@@ -1357,17 +1357,13 @@ A concatenation is also a target inside a **function** body — `{swap[3:0], swa
 `elaborate::assigned_names` asks each part for the signal it writes where `assigned_name`
 asked the target for one.
 
-**A `release` puts nothing back**, and the asymmetry that follows is the whole rule: a
-**net** reverts because its continuous drivers reach it again on the next pass, while a
-**variable** has no driver and so keeps the value the force left it holding. A net is
-therefore *floated* at the release (`exec::floats_when_released`): `propagate` re-asserts
-every continuous driver in the same settle round, so a driven net is restored before
-anything reads the `z` and the change journal shows no edge — while a net **nothing**
-drives really does read `z`, which leaving the forced value standing could not say
-(corpus `pr1735836`). "On the next
-pass" is load-bearing and is a known gap (#235): iverilog re-resolves the net at the
-`release` itself, so a design that reads the net in the *same* timestep sees the driver's
-value where this reads the value the force left (corpus `pr1832097a`). A releasing
+**A `release` puts nothing back.** A variable keeps the value the force left it
+holding. A net floats at release (`exec::floats_when_released`) and a net that
+nothing drives really does read `z` (corpus `pr1735836`). When a force comes off a
+net, `program::Boundary::NetReleased` hands control to `resume_thread` to run
+`propagate` before the next instruction reads it (corpus `pr1832097a`). This is
+still the same thread at the same instant, with its pending writes and instruction
+budget intact. Releasing an unforced net leaves its drivers alone. A releasing
 `reg` forced to `1010` stays `1010`; a releasing `wire` returns to its assignment. That
 is what iverilog does, and it is why there is no "displaced value" recorded anywhere — a
 `release` simply removes the drive, unless a procedural `assign` is still installed

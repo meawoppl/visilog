@@ -37,7 +37,7 @@ use crate::simulator::elaborate::{rename_event_control, rename_expression};
 use crate::simulator::eval::{eval, eval_sized, stamp_system_time};
 use crate::simulator::events::signals_read;
 use crate::simulator::exec::{
-    deassign_drive, drive_resolved, install_drive, release_drive, resolve_target, PendingUpdate,
+    deassign_drive, drive_resolved, install_drive, release_target, resolve_target, PendingUpdate,
     ResolvedTarget,
 };
 use crate::simulator::runner::SimulationError;
@@ -2112,8 +2112,44 @@ pub fn resume(
     store: &mut StateStore,
     tasks: &mut TaskContext,
 ) -> Result<Resume, SimulationError> {
+    // A standalone store has no continuous assignments to propagate.
     let mut pc = pc;
     let mut pending = Vec::new();
+    let mut steps = 0;
+    loop {
+        match run_until_release(program, pc, store, tasks, pending, &mut steps)? {
+            Boundary::Stopped(outcome) => return Ok(outcome),
+            Boundary::NetReleased {
+                pc: next,
+                pending: updates,
+            } => {
+                pc = next;
+                pending = updates;
+            }
+        }
+    }
+}
+
+/// A net release needs the simulator's drivers, but does not suspend the
+/// thread. Keep this hand-off private so standalone callers of [`resume`]
+/// still see only the usual stops.
+pub(super) enum Boundary {
+    Stopped(Resume),
+    NetReleased {
+        pc: usize,
+        pending: Vec<PendingUpdate>,
+    },
+}
+
+pub(super) fn run_until_release(
+    program: &Program,
+    mut pc: usize,
+    store: &mut StateStore,
+    tasks: &mut TaskContext,
+    mut pending: Vec<PendingUpdate>,
+    steps: &mut usize,
+) -> Result<Boundary, SimulationError> {
+    use Boundary::Stopped;
     // The subject of the `case` currently being matched. Comparisons always sit
     // between the `CaseSubject` that fills this and the arm bodies, and a delay
     // can only appear inside a body, so one slot is enough even when `case`
@@ -2121,12 +2157,11 @@ pub fn resume(
     let mut subject: Option<Register> = None;
     // A loop with no delay in it never returns from here on its own, so the
     // budget is what turns `forever a = 1;` into an error instead of a hang.
-    let mut steps = 0usize;
-
+    // A release hands control back without replenishing that budget.
     loop {
-        steps += 1;
-        if steps > MAX_INSTRUCTIONS {
-            return Err(SimulationError::NoConvergence { passes: steps });
+        *steps += 1;
+        if *steps > MAX_INSTRUCTIONS {
+            return Err(SimulationError::NoConvergence { passes: *steps });
         }
         // The writes a `$sscanf` or `$fgets` made through its arguments land
         // here, at the instruction boundary after the one that evaluated it —
@@ -2140,7 +2175,7 @@ pub fn resume(
         }
 
         let Some(instruction) = program.instructions.get(pc) else {
-            return Ok(Resume::Halted { pending });
+            return Ok(Stopped(Resume::Halted { pending }));
         };
 
         match instruction {
@@ -2188,7 +2223,12 @@ pub fn resume(
                 pc += 1;
             }
             Instruction::Release(target) => {
-                release_drive(store, target)?;
+                if release_target(store, target)? {
+                    return Ok(Boundary::NetReleased {
+                        pc: pc + 1,
+                        pending,
+                    });
+                }
                 pc += 1;
             }
             Instruction::JumpIfFalse { condition, target } => {
@@ -2265,7 +2305,7 @@ pub fn resume(
                 // `$finish` ends the simulation, so the rest of the block is
                 // not run — and the driver stops advancing time.
                 if tasks.finished() {
-                    return Ok(Resume::Halted { pending });
+                    return Ok(Stopped(Resume::Halted { pending }));
                 }
                 pc += 1;
             }
@@ -2273,11 +2313,11 @@ pub fn resume(
             // compiled, which is what lets `#n` name a variable the design
             // moves as it runs.
             Instruction::Delay(delay) => {
-                return Ok(Resume::Suspended {
+                return Ok(Stopped(Resume::Suspended {
                     pc: pc + 1,
                     delay: delay.ticks(store)?,
                     pending,
-                })
+                }))
             }
             // A true condition is not a wait at all, which is why the resume
             // point is this instruction rather than the next one: coming back
@@ -2288,18 +2328,18 @@ pub fn resume(
                     pc += 1;
                     continue;
                 }
-                return Ok(Resume::Waiting {
+                return Ok(Stopped(Resume::Waiting {
                     pc,
                     wait: WaitReason::Condition,
                     pending,
-                });
+                }));
             }
             Instruction::EventWait(control) => {
-                return Ok(Resume::Waiting {
+                return Ok(Stopped(Resume::Waiting {
                     pc: pc + 1,
                     wait: WaitReason::Event(control.clone()),
                     pending,
-                })
+                }))
             }
             Instruction::Hold {
                 slot,
@@ -2330,25 +2370,25 @@ pub fn resume(
             } => match program.scope_end_containing(scope, pc) {
                 Some(end) if !escapes_fork => pc = end,
                 _ => {
-                    return Ok(Resume::Disabled {
+                    return Ok(Stopped(Resume::Disabled {
                         scope: scope.clone(),
                         pc: pc + 1,
                         pending,
-                    })
+                    }))
                 }
             },
             // Spawning is the driver's to do — it owns the queue the threads
             // go on — so this hands the branch entry points out and parks the
             // block at the join.
             Instruction::Fork { branches, join } => {
-                return Ok(Resume::Forked {
+                return Ok(Stopped(Resume::Forked {
                     branches: branches.clone(),
                     site: pc,
                     pc: *join,
                     pending,
-                })
+                }))
             }
-            Instruction::JoinBranch => return Ok(Resume::BranchDone { pending }),
+            Instruction::JoinBranch => return Ok(Stopped(Resume::BranchDone { pending })),
             // Elaboration links every one of these before the design runs, so
             // reaching one means the task it names was never found — which is
             // the same thing a local enable of a name nothing declares is.
@@ -2358,13 +2398,13 @@ pub fn resume(
             // An activation needs storage made for it and a thread to run on,
             // both of which are the driver's.
             Instruction::AutomaticEnable { .. } => {
-                return Ok(Resume::Enabled {
+                return Ok(Stopped(Resume::Enabled {
                     site: pc,
                     pc: pc + 1,
                     pending,
-                })
+                }))
             }
-            Instruction::Halt => return Ok(Resume::Halted { pending }),
+            Instruction::Halt => return Ok(Stopped(Resume::Halted { pending })),
         }
     }
 }
