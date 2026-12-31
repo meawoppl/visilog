@@ -897,14 +897,26 @@ pub fn apply_drive(state: &mut StateStore, drive: &Drive) -> Result<bool, Simula
 
 /// `release v;` — drops the `force` on `v` and hands the signal back.
 ///
-/// What it falls back to is whatever else has a claim on it: the procedural
-/// `assign` underneath, if one is still installed, and otherwise the value the
-/// force displaced. That value is still the signal's last *procedural* one,
-/// because every write made while it was forced was discarded rather than
-/// stored.
+/// The driver resolves a released net again. A variable keeps the forced
+/// value unless a procedural `assign` underneath takes over.
 pub fn release_drive(state: &mut StateStore, target: &Expression) -> Result<(), SimulationError> {
+    release_target(state, target).map(|_| ())
+}
+
+/// Reports whether a net now needs its continuous drivers re-evaluated.
+pub(super) fn release_target(
+    state: &mut StateStore,
+    target: &Expression,
+) -> Result<bool, SimulationError> {
     let resolved = resolve_target(state, target)?;
+    let before = state.drive_count();
     remove_drives_over(state, &resolved, DriveLevel::Force)?;
+    let net = floats_when_released(state, &resolved);
+    if net && state.drive_count() == before {
+        // No force covered these bits. Floating them would overwrite a
+        // valid drive without invalidating its cached contribution.
+        return Ok(false);
+    }
     // A `release` puts nothing back. A **variable** therefore keeps the value
     // the force left it holding: nothing drives it, so nothing can say
     // otherwise. A **net** has no value of its own at all — only what its
@@ -914,14 +926,14 @@ pub fn release_drive(state: &mut StateStore, target: &Expression) -> Result<(), 
     // drives at all really is `z`, which is what iverilog 12.0 answers and
     // what leaving the forced value standing could not say (corpus
     // `pr1735836`).
-    if floats_when_released(state, &resolved) {
+    if net {
         let floating = Register::high_impedance(resolved.width(state));
         drive_at(state, &resolved, &floating, DriveLevel::Procedural)?;
     }
     if let Some(assign) = state.drive(resolved.name(), DriveLevel::Assign).cloned() {
         apply_drive(state, &assign)?;
     }
-    Ok(())
+    Ok(net)
 }
 
 /// Whether releasing this target leaves it floating: it names a **net**, which

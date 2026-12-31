@@ -2025,28 +2025,39 @@ impl Simulator {
         }
         let mut pc = cursor.pc;
         let mut carried = Vec::new();
+        let mut steps = 0;
         // A `disable` of another block does not suspend the block that wrote
         // it: the driver cancels what it named and control comes straight back
         // here. Looping rather than recursing keeps the store borrow inside
         // `resume` and lets the cancellation have the simulator mutably.
         loop {
-            let outcome = program::resume(
+            let outcome = match program::run_until_release(
                 &self.blocks[id].program,
                 pc,
                 &mut self.state,
                 &mut self.tasks,
-            )?;
+                carried,
+                &mut steps,
+            )? {
+                program::Boundary::NetReleased { pc: next, pending } => {
+                    // Re-resolve before the next instruction. A settle here
+                    // would also run other blocks and commit pending updates.
+                    self.propagate()?;
+                    pc = next;
+                    carried = pending;
+                    continue;
+                }
+                program::Boundary::Stopped(outcome) => outcome,
+            };
             let Resume::Disabled {
                 scope,
                 pc: next,
                 pending,
             } = outcome
             else {
-                let (mut updates, halted, next) = self.settled_resume(cursor, outcome)?;
-                carried.append(&mut updates);
-                return Ok((carried, halted, next));
+                return self.settled_resume(cursor, outcome);
             };
-            carried.extend(pending);
+            carried = pending;
             // A `disable` that named a scope *this* thread is inside cancels
             // this activation too — `cancel_scope` has already re-queued the
             // block at the scope's end, so carrying on from `pc + 1` would
@@ -10105,7 +10116,7 @@ mod tests {
 
     /// A **net**, unlike a variable, does revert when released — not because
     /// anything is put back, but because its continuous driver reaches it
-    /// again on the next pass.
+    /// again before the block continues.
     #[test]
     fn test_release_lets_a_net_return_to_its_driver() {
         let mut simulator = simulator_for(
@@ -10128,6 +10139,62 @@ mod tests {
         assert_eq!(simulator.get("w").unwrap().to_binary(), "0");
 
         simulator.advance(5).expect("time should advance");
+        assert_eq!(simulator.get("w").unwrap().to_binary(), "1");
+    }
+
+    /// Each released slice must see its own driver before the very next
+    /// statement. The force on the other slice survives, and a non-blocking
+    /// write stays pending across both releases.
+    #[test]
+    fn test_release_resolves_the_net_before_the_block_continues() {
+        let mut simulator = simulator_for(
+            r#"
+            module immediate();
+                wire [3:0] bus = 4'b0101;
+                reg [3:0] seen, done;
+                reg q, old, kept;
+                initial begin
+                    q = 0;
+                    #1 force bus[3:2] = 2'b11;
+                       force bus[0] = 0;
+                    #1 q <= 1;
+                       kept <= bus[0];
+                       release bus[0];
+                       seen = bus;
+                       old = q;
+                       release bus[3:2];
+                       done = bus;
+                       q <= 0;
+                end
+            endmodule
+        "#,
+        );
+
+        simulator.advance(2).expect("time should advance");
+        assert_eq!(simulator.get("seen").unwrap().to_binary(), "1101");
+        assert_eq!(simulator.get("done").unwrap().to_binary(), "0101");
+        assert_eq!(simulator.get("old").unwrap().to_binary(), "0");
+        assert_eq!(simulator.get("kept").unwrap().to_binary(), "0");
+        assert_eq!(simulator.get("q").unwrap().to_binary(), "0");
+    }
+
+    #[test]
+    fn test_releasing_an_unforced_net_leaves_its_driver_alone() {
+        let mut simulator = simulator_for(
+            r#"
+            module driven();
+                wire w = 1'b1;
+                reg seen;
+                initial begin
+                    #5 release w;
+                    seen = w;
+                end
+            endmodule
+        "#,
+        );
+
+        simulator.advance(5).expect("time should advance");
+        assert_eq!(simulator.get("seen").unwrap().to_binary(), "1");
         assert_eq!(simulator.get("w").unwrap().to_binary(), "1");
     }
 
